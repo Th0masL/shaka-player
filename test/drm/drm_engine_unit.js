@@ -146,6 +146,97 @@ describe('DrmEngine', () => {
   });
 
 
+  describe('temporary session handoff', () => {
+    const system = 'com.widevine.alpha';
+    /** @type {!shaka.drm.DrmEngine} */
+    let next;
+    /** @type {!shaka.test.FakeNetworkingEngine} */
+    let network;
+
+    beforeEach(async () => {
+      setDecodingInfoSpy([system]);
+      config.servers[system] = 'http://abc.drm/license';
+      tweakDrmInfos((infos) => {
+        infos[0].keySystem = system;
+        infos[0].keyIds = new Set(['01']);
+        infos[0].initData = [{
+          initDataType: 'cenc', initData: new Uint8Array([5]), keyId: '01',
+        }];
+      });
+      const closed = Promise.withResolvers();
+      session1.closed = closed.promise;
+      session1.close.and.callFake(() => {
+        closed.resolve();
+        return Promise.resolve();
+      });
+      await initAndAttach();
+      session1.keyStatuses = new Map([[makeKeyId(1), 'usable']]);
+      session1.on['keystatuseschange']({target: session1});
+      Object.assign(mockVideo, {mediaKeys: mockMediaKeys});
+      expect(await drmEngine.detachForReuse()).toBe(true);
+
+      network = new shaka.test.FakeNetworkingEngine();
+      network.setResponseValue(config.servers[system], new Uint8Array(1));
+      next = new shaka.drm.DrmEngine({
+        netEngine: network,
+        onError: (e) => fail(e),
+        onEvent: () => {},
+        onKeyStatus: () => {},
+        onExpirationUpdated: () => {},
+      });
+      const advanced = createAdvancedConfig(null);
+      advanced.headers = {'X-Part': 'two'};
+      const nextConfig = shaka.util.PlayerConfiguration.createDefault().drm;
+      nextConfig.servers = config.servers;
+      nextConfig.advanced[system] = advanced;
+      next.configure(nextConfig);
+      await next.initForPlayback(manifest.variants, []);
+    });
+
+    afterEach(async () => {
+      await next.destroy();
+    });
+
+    it('sends a renewal through the current load with its headers',
+        async () => {
+          expect(drmEngine.resumeForLoad(next)).toBe(true);
+          await next.destroy();
+          await drmEngine.attach(mockVideo);
+          session1.on['message']({
+            target: session1, messageType: 'license-renewal',
+            message: new Uint8Array(1),
+          });
+          await Util.shortDelay();
+          expect(network.request).toHaveBeenCalledTimes(1);
+          const request = network.request.calls.mostRecent().args[1];
+          expect(request.headers['X-Part']).toBe('two');
+          expect(request.licenseRequestType).toBe('license-renewal');
+          expect(session1.update).toHaveBeenCalled();
+        });
+
+    it('rejects expired, restricted and closed sessions', async () => {
+      session1.expiration = Date.now() - 1;
+      expect(drmEngine.resumeForLoad(next)).toBe(false);
+      session1.expiration = NaN;
+      session1.keyStatuses = new Map([[makeKeyId(1), 'output-restricted']]);
+      expect(drmEngine.resumeForLoad(next)).toBe(false);
+      session1.keyStatuses = new Map([[makeKeyId(1), 'usable']]);
+      await session1.close();
+      expect(drmEngine.resumeForLoad(next)).toBe(false);
+    });
+
+    it('rejects a changed license service or initialization data', () => {
+      const info = next.getDrmInfo();
+      const uri = info.licenseServerUri;
+      info.licenseServerUri = uri + '/other';
+      expect(drmEngine.resumeForLoad(next)).toBe(false);
+      info.licenseServerUri = uri;
+      info.initData = [{initDataType: 'cenc',
+        initData: new Uint8Array([6]), keyId: '01'}];
+      expect(drmEngine.resumeForLoad(next)).toBe(false);
+    });
+  });
+
   describe('createOrLoad', () => {
     it('does not hang when given empty init data for offline', async () => {
       tweakDrmInfos((drmInfos) => {

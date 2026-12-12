@@ -1316,6 +1316,19 @@ describe('Player', () => {
             expect(createdDrmEngines[1].destroy).toHaveBeenCalled();
           });
 
+      it('discards a parked engine when entering an authorization scope',
+          async () => {
+            player.configure('drm.keepDrmEngineOnDetach', true);
+            await player.load(fakeManifestUri, 0, fakeMimeType);
+            createdDrmEngines[0].setDrmInfo(makeDrmInfo());
+            await player.unload();
+            expect(createdDrmEngines[0].destroy).not.toHaveBeenCalled();
+
+            await player.load(fakeManifestUri, 0, fakeMimeType, 'new user');
+            expect(createdDrmEngines[0].destroy).toHaveBeenCalledTimes(1);
+            expect(createdDrmEngines.length).toBe(2);
+          });
+
       it('destroys a kept DrmEngine on player destroy', async () => {
         player.configure('drm.keepDrmEngineOnDetach', true);
 
