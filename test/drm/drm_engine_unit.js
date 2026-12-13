@@ -146,6 +146,162 @@ describe('DrmEngine', () => {
   });
 
 
+  describe('temporary session handoff', () => {
+    const system = 'com.widevine.alpha';
+    /** @type {!shaka.drm.DrmEngine} */
+    let next;
+    /** @type {!shaka.test.FakeNetworkingEngine} */
+    let network;
+
+    beforeEach(async () => {
+      setDecodingInfoSpy([system]);
+      config.servers[system] = 'http://abc.drm/license';
+      tweakDrmInfos((infos) => {
+        infos[0].keySystem = system;
+        infos[0].keyIds = new Set(['01']);
+        infos[0].initData = [{
+          initDataType: 'cenc', initData: new Uint8Array([5]), keyId: '01',
+        }];
+      });
+      const closed = Promise.withResolvers();
+      session1.closed = closed.promise;
+      session1.close.and.callFake(() => {
+        closed.resolve();
+        return Promise.resolve();
+      });
+      await initAndAttach();
+      session1.keyStatuses = new Map([[makeKeyId(1), 'usable']]);
+      session1.on['keystatuseschange']({target: session1});
+      Object.assign(mockVideo, {mediaKeys: mockMediaKeys});
+
+      network = new shaka.test.FakeNetworkingEngine();
+      network.setResponseValue(config.servers[system], new Uint8Array(1));
+      next = new shaka.drm.DrmEngine({
+        netEngine: network,
+        onError: (e) => fail(e),
+        onEvent: () => {},
+        onKeyStatus: () => {},
+        onExpirationUpdated: () => {},
+      });
+      const advanced = createAdvancedConfig(null);
+      advanced.headers = {'X-Part': 'two'};
+      const nextConfig = shaka.util.PlayerConfiguration.createDefault().drm;
+      nextConfig.servers = config.servers;
+      nextConfig.advanced[system] = advanced;
+      next.configure(nextConfig);
+    });
+
+    afterEach(async () => {
+      await next.destroy();
+    });
+
+    function renew() {
+      session1.on['message']({
+        target: session1, messageType: 'license-renewal',
+        message: new Uint8Array(1),
+      });
+    }
+
+    async function prepareHandoff() {
+      expect(drmEngine.suspendForReuse()).toBe(true);
+      await next.initForPlayback(manifest.variants, []);
+    }
+
+    it('waits for CDM updates and resets license time', async () => {
+      const update = Promise.withResolvers();
+      session1.update.and.returnValue(update.promise);
+      const now = Date.now();
+      const clock = spyOn(Date, 'now').and.returnValue(now);
+      renew();
+      clock.and.returnValue(now + 100);
+      await Util.shortDelay();
+      expect(session1.update).toHaveBeenCalled();
+      expect(drmEngine.suspendForReuse()).toBe(false);
+      update.resolve();
+      await update.promise;
+      expect(drmEngine.getLicenseTime()).toBeGreaterThan(0);
+      await prepareHandoff();
+      expect(drmEngine.resumeForLoad(next)).toBe(true);
+      expect(drmEngine.getLicenseTime()).toBeNaN();
+    });
+
+    it('rejects a renewal arriving during handoff', async () => {
+      await prepareHandoff();
+      renew();
+      expect(fakeNetEngine.request).not.toHaveBeenCalled();
+      expect(drmEngine.resumeForLoad(next)).toBe(false);
+    });
+
+    it('rejects a key status change during handoff', async () => {
+      await prepareHandoff();
+      session1.on['keystatuseschange']({target: session1});
+      expect(drmEngine.resumeForLoad(next)).toBe(false);
+    });
+
+    it('rejects changed negotiated capabilities', async () => {
+      const caps = mockMediaKeySystemAccess.getConfiguration();
+      caps.persistentState = 'required';
+      mockMediaKeySystemAccess.getConfiguration.and.returnValue(caps);
+      await prepareHandoff();
+      expect(drmEngine.resumeForLoad(next)).toBe(false);
+    });
+
+    it('requires usable keys even with identical init data', async () => {
+      await prepareHandoff();
+      const info = next.getDrmInfo();
+      info.keyIds.add('02');
+      expect(drmEngine.resumeForLoad(next)).toBe(false);
+      info.keyIds.delete('02');
+      session1.keyStatuses.set(makeKeyId(2), 'output-restricted');
+      expect(drmEngine.resumeForLoad(next)).toBe(false);
+      session1.keyStatuses = new Map([[makeKeyId(1), 'usable']]);
+      expect(drmEngine.resumeForLoad(next)).toBe(true);
+    });
+
+    it('sends a renewal through the current load with its headers',
+        async () => {
+          expect(drmEngine.suspendForReuse()).toBe(true);
+          const reused = await next.initForPlayback(
+              manifest.variants, [], false, drmEngine);
+          expect(reused).toBe(drmEngine);
+          expect(mockMediaKeySystemAccess.createMediaKeys)
+              .toHaveBeenCalledTimes(1);
+          await next.destroy();
+          await drmEngine.attach(mockVideo);
+          renew();
+          await Util.shortDelay();
+          expect(network.request).toHaveBeenCalledTimes(1);
+          const request = network.request.calls.mostRecent().args[1];
+          expect(request.headers['X-Part']).toBe('two');
+          expect(request.licenseRequestType).toBe('license-renewal');
+          expect(session1.update).toHaveBeenCalled();
+        });
+
+    it('rejects expired and closed sessions', async () => {
+      await prepareHandoff();
+      session1.expiration = Date.now() - 1;
+      expect(drmEngine.resumeForLoad(next)).toBe(false);
+      session1.expiration = NaN;
+      await session1.close();
+      expect(drmEngine.resumeForLoad(next)).toBe(false);
+    });
+
+    it('rejects changed key system, license service or init data', async () => {
+      await prepareHandoff();
+      const info = next.getDrmInfo();
+      info.keySystem = 'org.w3.clearkey';
+      expect(drmEngine.resumeForLoad(next)).toBe(false);
+      info.keySystem = system;
+      const uri = info.licenseServerUri;
+      info.licenseServerUri = uri + '/other';
+      expect(drmEngine.resumeForLoad(next)).toBe(false);
+      info.licenseServerUri = uri;
+      info.initData = [{initDataType: 'cenc',
+        initData: new Uint8Array([6]), keyId: '01'}];
+      expect(drmEngine.resumeForLoad(next)).toBe(false);
+    });
+  });
+
   describe('createOrLoad', () => {
     it('does not hang when given empty init data for offline', async () => {
       tweakDrmInfos((drmInfos) => {

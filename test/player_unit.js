@@ -1180,6 +1180,7 @@ describe('Player', () => {
 
       /** @type {!Array<!shaka.test.FakeDrmEngine>} */
       let createdDrmEngines;
+      let acceptCandidate;
 
       /** @return {shaka.extern.DrmInfo} */
       function makeDrmInfo() {
@@ -1201,8 +1202,17 @@ describe('Player', () => {
 
       beforeEach(() => {
         createdDrmEngines = [];
+        acceptCandidate = true;
         player.createDrmEngine = () => {
           const engine = new shaka.test.FakeDrmEngine();
+          engine.initForPlayback.and.callFake(
+              async (variants, ids, live, candidate) => {
+                if (!acceptCandidate) {
+                  await Util.shortDelay();
+                  return undefined;
+                }
+                return candidate;
+              });
           createdDrmEngines.push(engine);
           return engine;
         };
@@ -1314,6 +1324,137 @@ describe('Player', () => {
             expect(createdDrmEngines.length).toBe(2);
             expect(createdDrmEngines[0].destroy).not.toHaveBeenCalled();
             expect(createdDrmEngines[1].destroy).toHaveBeenCalled();
+          });
+
+      describe('scoped DASH loads', () => {
+        beforeEach(async () => {
+          manifest.type = shaka.media.ManifestParser.DASH;
+          await player.load(fakeManifestUri, 0, fakeMimeType, 'user');
+          const first = createdDrmEngines[0];
+          first.suspendForReuse = () => true;
+        });
+
+        it('reuses once and closes on scope change', async () => {
+          const first = createdDrmEngines[0];
+          await player.load(otherManifestUri, 0, fakeMimeType, 'user');
+          expect(first.attach).toHaveBeenCalledTimes(2);
+          expect(first.destroy).not.toHaveBeenCalled();
+          expect(createdDrmEngines[1].destroy).toHaveBeenCalledTimes(1);
+          await player.load(otherManifestUri, 0, fakeMimeType, 'other');
+          expect(first.destroy).toHaveBeenCalledTimes(1);
+          expect(createdDrmEngines[2].attach).toHaveBeenCalled();
+        });
+
+        it('falls back for a custom init data transform', async () => {
+          player.configure('drm.initDataTransform', (data, type, info) => data);
+          await player.load(otherManifestUri, 0, fakeMimeType, 'user');
+          expect(createdDrmEngines[0].destroy).toHaveBeenCalledTimes(1);
+          expect(createdDrmEngines[1].attach).toHaveBeenCalled();
+        });
+
+        it('releases scoped sessions on sign-out even with retention enabled',
+            async () => {
+              player.configure('drm.keepDrmEngineOnDetach', true);
+              const first = createdDrmEngines[0];
+              first.setDrmInfo(makeDrmInfo());
+              await player.unload();
+              expect(first.destroy).toHaveBeenCalledTimes(1);
+              await player.load(fakeManifestUri, 0, fakeMimeType);
+              expect(createdDrmEngines[1].attach).toHaveBeenCalled();
+            });
+
+        it('discards the candidate when loading a preload', async () => {
+          const preload = await player.preload(
+              otherManifestUri, 0, fakeMimeType);
+          await preload.waitForFinish();
+          await player.load(preload, 0, fakeMimeType, 'user');
+          expect(createdDrmEngines[0].destroy).toHaveBeenCalledTimes(1);
+          expect(createdDrmEngines[1].attach).toHaveBeenCalled();
+        });
+
+        it('releases rejected keys before opening MediaSource', async () => {
+          acceptCandidate = false;
+          mediaSourceEngine.open.and.callFake(() => {
+            expect(createdDrmEngines[0].destroy).toHaveBeenCalledTimes(1);
+            return Promise.resolve();
+          });
+          await player.load(otherManifestUri, 0, fakeMimeType, 'user');
+          expect(createdDrmEngines[0].destroy).toHaveBeenCalledTimes(1);
+          expect(createdDrmEngines[1].attach).toHaveBeenCalled();
+        });
+
+        it('honors sign-out during a scoped switch', async () => {
+          let signOut;
+          const onUnload = () => {
+            player.removeEventListener('unloading', onUnload);
+            signOut = player.unload();
+          };
+          player.addEventListener('unloading', onUnload);
+          await player.load(otherManifestUri, 0, fakeMimeType, 'user')
+              .catch(Util.spyFunc(checkError));
+          await signOut;
+          expect(checkError).toHaveBeenCalledTimes(1);
+          expect(createdDrmEngines[0].destroy).toHaveBeenCalledTimes(1);
+          expect(player.getAssetUri()).toBeNull();
+        });
+
+        it('does not reuse an interrupted load during attach', async () => {
+          const first = createdDrmEngines[0];
+          let latest;
+          first.attach.and.callFake(() => {
+            first.attach.and.returnValue(Promise.resolve());
+            latest = player.load(fakeManifestUri, 0, fakeMimeType, 'user');
+            return Promise.resolve();
+          });
+          await player.load(otherManifestUri, 0, fakeMimeType, 'user')
+              .catch(Util.spyFunc(checkError));
+          await latest;
+          expect(checkError).toHaveBeenCalledTimes(1);
+          expect(first.destroy).toHaveBeenCalledTimes(1);
+        });
+
+        it('closes the old sessions on a manifest error', async () => {
+          const parser = new shaka.test.FakeManifestParser(manifest);
+          const error = new shaka.util.Error(
+              shaka.util.Error.Severity.CRITICAL,
+              shaka.util.Error.Category.MANIFEST,
+              shaka.util.Error.Code.DASH_INVALID_XML);
+          parser.start.and.callFake(() => Promise.reject(error));
+          shaka.media.ManifestParser.registerParserByMime(
+              fakeMimeType, () => parser);
+          await expectAsync(player.load(otherManifestUri, 0, fakeMimeType,
+              'user')).toBeRejectedWith(error);
+          expect(createdDrmEngines[0].destroy).toHaveBeenCalledTimes(1);
+        });
+
+        it('closes the old sessions even if parsing stalls', async () => {
+          const parser = new shaka.test.FakeManifestParser(manifest);
+          const started = Promise.withResolvers();
+          parser.start.and.callFake(() => {
+            started.resolve();
+            return new Promise(() => {});
+          });
+          shaka.media.ManifestParser.registerParserByMime(
+              fakeMimeType, () => parser);
+          const load = player.load(otherManifestUri, 0, fakeMimeType, 'user');
+          load.catch(() => {});
+          await started.promise;
+          await player.destroy();
+          expect(createdDrmEngines[0].destroy).toHaveBeenCalledTimes(1);
+        });
+      });
+
+      it('discards a parked engine when entering an authorization scope',
+          async () => {
+            player.configure('drm.keepDrmEngineOnDetach', true);
+            await player.load(fakeManifestUri, 0, fakeMimeType);
+            createdDrmEngines[0].setDrmInfo(makeDrmInfo());
+            await player.unload();
+            expect(createdDrmEngines[0].destroy).not.toHaveBeenCalled();
+
+            await player.load(fakeManifestUri, 0, fakeMimeType, 'new user');
+            expect(createdDrmEngines[0].destroy).toHaveBeenCalledTimes(1);
+            expect(createdDrmEngines.length).toBe(2);
           });
 
       it('destroys a kept DrmEngine on player destroy', async () => {
