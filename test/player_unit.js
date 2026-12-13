@@ -1203,6 +1203,8 @@ describe('Player', () => {
         createdDrmEngines = [];
         player.createDrmEngine = () => {
           const engine = new shaka.test.FakeDrmEngine();
+          engine.initForPlayback.and.callFake(
+              (variants, ids, live, candidate) => Promise.resolve(candidate));
           createdDrmEngines.push(engine);
           return engine;
         };
@@ -1315,6 +1317,49 @@ describe('Player', () => {
             expect(createdDrmEngines[0].destroy).not.toHaveBeenCalled();
             expect(createdDrmEngines[1].destroy).toHaveBeenCalled();
           });
+
+      describe('scoped DASH loads', () => {
+        beforeEach(async () => {
+          manifest.type = shaka.media.ManifestParser.DASH;
+          await player.load(fakeManifestUri, 0, fakeMimeType, 'user');
+          const first = createdDrmEngines[0];
+          first.suspendForReuse = () => true;
+        });
+
+        it('reuses once and closes on scope change', async () => {
+          const first = createdDrmEngines[0];
+          await player.load(otherManifestUri, 0, fakeMimeType, 'user');
+          expect(first.attach).toHaveBeenCalledTimes(2);
+          expect(first.destroy).not.toHaveBeenCalled();
+          expect(createdDrmEngines[1].destroy).toHaveBeenCalledTimes(1);
+          await player.load(otherManifestUri, 0, fakeMimeType, 'other');
+          expect(first.destroy).toHaveBeenCalledTimes(1);
+          expect(createdDrmEngines[2].attach).toHaveBeenCalled();
+        });
+
+        it('falls back for a custom init data transform', async () => {
+          player.configure('drm.initDataTransform', (data, type, info) => data);
+          await player.load(otherManifestUri, 0, fakeMimeType, 'user');
+          expect(createdDrmEngines[0].destroy).toHaveBeenCalledTimes(1);
+          expect(createdDrmEngines[1].attach).toHaveBeenCalled();
+        });
+
+        it('closes the old sessions even if parsing stalls', async () => {
+          const parser = new shaka.test.FakeManifestParser(manifest);
+          const started = Promise.withResolvers();
+          parser.start.and.callFake(() => {
+            started.resolve();
+            return new Promise(() => {});
+          });
+          shaka.media.ManifestParser.registerParserByMime(
+              fakeMimeType, () => parser);
+          const load = player.load(otherManifestUri, 0, fakeMimeType, 'user');
+          load.catch(() => {});
+          await started.promise;
+          await player.destroy();
+          expect(createdDrmEngines[0].destroy).toHaveBeenCalledTimes(1);
+        });
+      });
 
       it('discards a parked engine when entering an authorization scope',
           async () => {

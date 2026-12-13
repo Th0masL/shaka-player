@@ -173,7 +173,7 @@ describe('DrmEngine', () => {
       session1.keyStatuses = new Map([[makeKeyId(1), 'usable']]);
       session1.on['keystatuseschange']({target: session1});
       Object.assign(mockVideo, {mediaKeys: mockMediaKeys});
-      expect(await drmEngine.detachForReuse()).toBe(true);
+      expect(drmEngine.suspendForReuse()).toBe(true);
 
       network = new shaka.test.FakeNetworkingEngine();
       network.setResponseValue(config.servers[system], new Uint8Array(1));
@@ -190,7 +190,6 @@ describe('DrmEngine', () => {
       nextConfig.servers = config.servers;
       nextConfig.advanced[system] = advanced;
       next.configure(nextConfig);
-      await next.initForPlayback(manifest.variants, []);
     });
 
     afterEach(async () => {
@@ -199,7 +198,11 @@ describe('DrmEngine', () => {
 
     it('sends a renewal through the current load with its headers',
         async () => {
-          expect(drmEngine.resumeForLoad(next)).toBe(true);
+          const reused = await next.initForPlayback(
+              manifest.variants, [], false, drmEngine);
+          expect(reused).toBe(drmEngine);
+          expect(mockMediaKeySystemAccess.createMediaKeys)
+              .toHaveBeenCalledTimes(1);
           await next.destroy();
           await drmEngine.attach(mockVideo);
           session1.on['message']({
@@ -215,6 +218,7 @@ describe('DrmEngine', () => {
         });
 
     it('rejects expired, restricted and closed sessions', async () => {
+      await next.initForPlayback(manifest.variants, []);
       session1.expiration = Date.now() - 1;
       expect(drmEngine.resumeForLoad(next)).toBe(false);
       session1.expiration = NaN;
@@ -225,7 +229,8 @@ describe('DrmEngine', () => {
       expect(drmEngine.resumeForLoad(next)).toBe(false);
     });
 
-    it('rejects a changed license service or initialization data', () => {
+    it('rejects changed license service or init data', async () => {
+      await next.initForPlayback(manifest.variants, []);
       const info = next.getDrmInfo();
       const uri = info.licenseServerUri;
       info.licenseServerUri = uri + '/other';
